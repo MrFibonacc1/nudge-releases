@@ -1,0 +1,13 @@
+name: Try
+# Shows that Mac and Windows computers start for this repo. It uses no code and no secrets.
+on: workflow_dispatch
+permissions: {}
+jobs:
+  try:
+    strategy:
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - run: echo "This computer started."
