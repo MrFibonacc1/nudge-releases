@@ -1,0 +1,200 @@
+name: Release
+# Builds Nudge for Mac and Windows and puts both on one GitHub release, with a signed list that the apps check before they install anything.
+# It runs in the public repo for releases, where GitHub's computers cost nothing, on a copy of the private code that is gone when it ends.
+# Anyone can read what is printed there, so what the build says is kept out of the log. In the private repo it does nothing.
+# After a change here or in windows.yml, copy both files to the public repo. It starts by hand, and only from there. See docs/RELEASING.md.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, like 0.2.0"
+        required: true
+      notes:
+        description: "What is new, in a line or two"
+        default: ""
+      code:
+        description: "The branch or commit of the code"
+        default: "context-tools"
+permissions:
+  contents: read
+# One release at a time, and never cut off halfway.
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == 'MrFibonacc1/nudge-releases'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.setup.outputs.version }}
+      repo: ${{ steps.setup.outputs.repo }}
+      code: ${{ steps.code.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          repository: MrFibonacc1/nudge
+          ref: ${{ inputs.code }}
+          token: ${{ secrets.CODE_TOKEN }}
+      # Every job builds this one commit, also when the branch moves on meanwhile.
+      - name: Which code is it, and is this the workflow that came with it?
+        id: code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "code=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          for file in release.yml windows.yml; do
+            gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/$file?ref=$GITHUB_SHA" -H "Accept: application/vnd.github.raw" | cmp -s - ".github/workflows/$file" || { echo "::error::$file here is not the one in the code. Copy it over first. See docs/RELEASING.md."; exit 1; }
+          done
+      - name: Is everything set up?
+        id: setup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASKED: ${{ inputs.version }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          HAS_KEY: ${{ secrets.UPDATE_KEY != '' }}
+          HAS_TOKEN: ${{ secrets.RELEASES_TOKEN != '' }}
+          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          HAS_CERT: ${{ secrets.MAC_CERT != '' }}
+          HAS_APPLE: ${{ secrets.APPLE_ID != '' }}
+        run: |
+          version="${ASKED:-${TAG#v}}"
+          [[ "$version" =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$ ]] || { echo "::error::\"$version\" is not a version like 1.2.3."; exit 1; }
+          repo="$(jq -r .repo Resources/updates.json)"
+          [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ && -n "$(jq -r .key Resources/updates.json)" && "$HAS_KEY" == true ]] || { echo "::error::Run scripts/update-key.sh first, commit Resources/updates.json, and save the secret UPDATE_KEY. See docs/RELEASING.md."; exit 1; }
+          [[ "$repo" == "$GITHUB_REPOSITORY" || "$HAS_TOKEN" == true ]] || { echo "::error::The secret RELEASES_TOKEN is missing. It lets this run add files to $repo."; exit 1; }
+          # An older number would be the newest release on the page, and no app out there would ever see it.
+          # A list can be empty. Any error, also "not found", leaves it unknown what is out, and then nothing is released.
+          [[ "$repo" == "$GITHUB_REPOSITORY" ]] || export GH_TOKEN="$RELEASES_TOKEN"
+          out="$(gh api "repos/$repo/releases?per_page=100" --jq '.[] | select((.draft or .prerelease) | not) | .tag_name | select(test("^v?[0-9]+[.][0-9]+[.][0-9]+$")) | ltrimstr("v")')" || { echo "::error::GitHub did not say which versions of $repo are out. Try again. If $repo is private, check RELEASES_TOKEN."; exit 1; }
+          last="$(sort -V <<< "$out" | tail -1)"
+          [[ -z "$last" || ( "$last" != "$version" && "$(printf '%s\n' "$last" "$version" | sort -V | tail -1)" == "$version" ) ]] || { echo "::error::Version $last is out already. The new one has to be higher than that."; exit 1; }
+          [[ "$HAS_CERT" == true ]] || echo "::warning::No MAC_CERT. The Mac app gets no real signature, so macOS asks for all permissions again after each update."
+          [[ "$HAS_CERT" == true || "$HAS_APPLE" != true ]] || { echo "::error::There is an APPLE_ID but no MAC_CERT. Apple only checks an app that is signed."; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+
+  mac:
+    needs: check
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      NUDGE_VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          repository: MrFibonacc1/nudge
+          ref: ${{ needs.check.outputs.code }}
+          token: ${{ secrets.CODE_TOKEN }}
+      - name: Build and test
+        run: |
+          swift build --product nudge-tests > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::The Mac tests do not build. Run scripts/check.sh on your Mac to see why."; exit 1; }
+          .build/debug/nudge-tests > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::A Mac test failed. Run scripts/check.sh on your Mac to see which."; exit 1; }
+      - name: Get the signing certificate
+        env:
+          MAC_CERT: ${{ secrets.MAC_CERT }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+        if: env.MAC_CERT != ''
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"; password="$(uuidgen)"
+          echo "$MAC_CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MAC_CERT_PASSWORD" -k "$keychain" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          id="$(security find-identity -p codesigning "$keychain" | sed -n 's/.*"\(.*\)".*/\1/p' | head -1)"
+          # Without this check the app would go out with no real signature, and every user would lose their permissions.
+          [ -n "$id" ] || { echo "::error::MAC_CERT holds no certificate that can sign. Export it with its private key."; exit 1; }
+          echo "NUDGE_SIGN_ID=$id" >> "$GITHUB_ENV"
+      - name: Save the notary sign-in
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        if: env.APPLE_ID != ''
+        run: |
+          xcrun notarytool store-credentials nudge-notary --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::Apple did not take the sign-in. Check APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD."; exit 1; }
+          echo "NUDGE_NOTARY_PROFILE=nudge-notary" >> "$GITHUB_ENV"
+      - name: Make the app
+        run: |
+          ./scripts/release.sh > "$RUNNER_TEMP/log" 2>&1 || { echo "::error::The Mac app was not made. Run scripts/release.sh on your Mac to see why."; exit 1; }
+          mv "dist/Nudge-$NUDGE_VERSION.zip" dist/Nudge-mac-arm64.zip
+      - name: The zip holds an app that starts, and takes no test commands
+        run: |
+          mkdir "$RUNNER_TEMP/try" && ditto -x -k dist/Nudge-mac-arm64.zip "$RUNNER_TEMP/try"
+          app="$RUNNER_TEMP/try/Nudge.app"
+          codesign --verify --strict "$app"
+          codesign -dv "$app" 2>&1 | grep -q 'flags=.*runtime' || { echo "The app has no hardened runtime."; exit 1; }
+          codesign -d --entitlements - --xml "$app" 2>/dev/null | grep -q com.apple.security.device.audio-input || { echo "The app may not use the microphone."; exit 1; }
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$NUDGE_VERSION"
+          cmp Resources/updates.json "$app/Contents/Resources/updates.json"
+          grep -q "==== WhisperKit ====" "$app/Contents/Resources/Credits.txt" || { echo "The licences are not in the app."; exit 1; }
+          "$app/Contents/MacOS/Nudge" --help
+          if "$app/Contents/MacOS/Nudge" --run hello; then echo "--run was not refused"; exit 1; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-mac
+          path: dist/Nudge-mac-arm64.zip
+          retention-days: 3
+
+  windows:
+    needs: check
+    uses: ./.github/workflows/windows.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+      code: ${{ needs.check.outputs.code }}
+    secrets:
+      CODE_TOKEN: ${{ secrets.CODE_TOKEN }}
+
+  publish:
+    needs: [check, mac, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Only this job may write, and only here is the key.
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      REPO: ${{ needs.check.outputs.repo }}
+      NOTES: ${{ inputs.notes }}
+      GH_TOKEN: ${{ needs.check.outputs.repo == github.repository && github.token || secrets.RELEASES_TOKEN }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          repository: MrFibonacc1/nudge
+          ref: ${{ needs.check.outputs.code }}
+          token: ${{ secrets.CODE_TOKEN }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-mac
+          path: out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: Nudge-windows-setup
+          path: out
+      - name: Sign the list
+        env:
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+        run: node scripts/update-list.mjs "$VERSION" out "$NOTES"
+      - name: Publish
+        run: |
+          {
+            [ -z "$NOTES" ] || printf '%s\n\n' "$NOTES"
+            echo "**Mac** (Apple silicon, macOS 14.2 or newer): get \`Nudge-mac-arm64.zip\`, open it, and move Nudge to Applications. Open it once. If macOS stops it, go to System Settings, Privacy & Security, and press **Open Anyway**. It asks for your password."
+            echo
+            echo "**Windows** (11, or 10 from version 2004): get \`Nudge-windows-setup.exe\` and run it. If Windows warns, press **More info**, then **Run anyway**."
+            echo
+            echo "Have Nudge already? Press **Update** in the app."
+          } > notes.md
+          # A draft until every file is there, so nobody ever sees half a release.
+          # In this repo the tag has to name what was built. Without this it would be the newest of the main branch.
+          target=(); [[ "$REPO" != "$GITHUB_REPOSITORY" ]] || target=(--target "$GITHUB_SHA")
+          gh release create "v$VERSION" -R "$REPO" "${target[@]}" --draft --title "Nudge $VERSION" --notes-file notes.md \
+            out/Nudge-mac-arm64.zip out/Nudge-windows-setup.exe out/Nudge-windows-x64.zip out/nudge-update.json out/nudge-update.json.sig
+          gh release edit "v$VERSION" -R "$REPO" --draft=false --latest

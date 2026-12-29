@@ -1,0 +1,91 @@
+name: Windows build
+# Builds Nudge for Windows and keeps the installer as a download on the run's page. It starts by hand, since a private repo pays for each minute.
+# release.yml runs this too, in the public repo, with the version of the release. What the build says is then kept out of the log.
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      code:
+        type: string
+        required: true
+    secrets:
+      CODE_TOKEN:
+        required: true
+permissions:
+  contents: read
+# A newer run on the same branch ends the older one. A release is never cut off.
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !inputs.version }}
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          repository: ${{ inputs.code && 'MrFibonacc1/nudge' || github.repository }}
+          ref: ${{ inputs.code || github.sha }}
+          token: ${{ secrets.CODE_TOKEN || github.token }}
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257 # main, December 2026
+        with:
+          branch: swift-6.1-release
+          tag: 6.1-RELEASE
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: "10.0.x"
+      - name: Build the app and the helper, and run the tests
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          # A build that is no release is never newer than one.
+          $version = if ($env:VERSION) { $env:VERSION } else { "0.1.0" }
+          if (-not $env:VERSION) { ./windows/build.ps1 -Version $version; exit $LASTEXITCODE }
+          try { ./windows/build.ps1 -Version $version *> "$env:RUNNER_TEMP\build.log" } catch { Write-Host "::error::The Windows build or a test failed. Run the Windows build in the private repo to see why."; exit 1 }
+      - name: Make the installer
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $known = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $known)) { choco install innosetup -y --no-progress | Out-Null }
+            $iscc = $known
+          } else { $iscc = $iscc.Source }
+          $version = if ($env:VERSION) { $env:VERSION } else { "0.1.0" }
+          & $iscc "/DAppVersion=$version" windows\installer\nudge.iss > "$env:RUNNER_TEMP\installer.log"
+          if ($LASTEXITCODE -ne 0) { if (-not $env:VERSION) { Get-Content "$env:RUNNER_TEMP\installer.log" -Tail 40 }; throw "The installer build failed." }
+          Compress-Archive -Path windows\dist\Nudge\* -DestinationPath windows\dist\Nudge-windows-x64.zip
+      # Installed as a user would, then looked at with nothing but Windows' own folders to find files in.
+      - name: What the installer puts there starts, and it takes itself away again
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $setup = "$PWD\windows\dist\Nudge-windows-setup.exe"
+          $made = Start-Process $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /LOG=`"$env:RUNNER_TEMP\setup.log`"" -Wait -PassThru
+          if ($made.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; throw "The installer ended with $($made.ExitCode)." }
+          $app = "$env:LOCALAPPDATA\Programs\Nudge"
+          foreach ($name in "Nudge.exe", "swiftCore.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll", "runtimes\win-x64\whisper.dll", "Credits.txt") { if (-not (Test-Path "$app\$name")) { throw "$name is not installed." } }
+          # A wrong version would be offered its own update for ever. Without the right key it would never find one.
+          $version = if ($env:VERSION) { $env:VERSION } else { "0.1.0" }
+          $is = (Get-Item "$app\Nudge.exe").VersionInfo.FileVersion
+          if ($is -ne "$version.0") { throw "Nudge.exe says it is $is, not $version." }
+          if ((Get-FileHash "$app\updates.json").Hash -ne (Get-FileHash Resources\updates.json).Hash) { throw "The installed updates.json is not the one in Resources." }
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          & "$app\NudgeHelper.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "The installed helper did not start." }
+          Start-Process "$app\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
+          if (Test-Path "$app\Nudge.exe") { throw "The uninstaller left Nudge there." }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Nudge-windows-setup
+          path: |
+            windows/dist/Nudge-windows-setup.exe
+            windows/dist/Nudge-windows-x64.zip
