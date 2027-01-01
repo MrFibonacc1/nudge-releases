@@ -15,6 +15,10 @@ on:
       code:
         description: "The branch or commit of the code"
         default: "context-tools"
+      publish:
+        description: "Put it out for everyone. Off: only a try, and nothing is kept"
+        type: boolean
+        default: false
 permissions:
   contents: read
 # One release at a time, and never cut off halfway.
@@ -136,11 +140,20 @@ jobs:
           grep -q "==== WhisperKit ====" "$app/Contents/Resources/Credits.txt" || { echo "The licences are not in the app."; exit 1; }
           "$app/Contents/MacOS/Nudge" --help
           if "$app/Contents/MacOS/Nudge" --run hello; then echo "--run was not refused"; exit 1; fi
+      # Everyone can get a file that is kept here. A try keeps none.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: inputs.publish
         with:
           name: release-mac
           path: dist/Nudge-mac-arm64.zip
           retention-days: 3
+      # The app itself goes out without the names of its functions. A crash report is read with this one.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: inputs.publish
+        with:
+          name: full-program-mac
+          path: dist/Nudge-full
+          retention-days: 90
 
   windows:
     needs: check
@@ -148,11 +161,13 @@ jobs:
     with:
       version: ${{ needs.check.outputs.version }}
       code: ${{ needs.check.outputs.code }}
+      keep: ${{ inputs.publish }}
     secrets:
       CODE_TOKEN: ${{ secrets.CODE_TOKEN }}
 
   publish:
     needs: [check, mac, windows]
+    if: inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Only this job may write, and only here is the key.

@@ -11,6 +11,10 @@ on:
       code:
         type: string
         required: true
+      # Off: a try, whose files nobody gets.
+      keep:
+        type: boolean
+        default: false
     secrets:
       CODE_TOKEN:
         required: true
@@ -47,6 +51,36 @@ jobs:
           $version = if ($env:VERSION) { $env:VERSION } else { "0.1.0" }
           if (-not $env:VERSION) { ./windows/build.ps1 -Version $version; exit $LASTEXITCODE }
           try { ./windows/build.ps1 -Version $version *> "$env:RUNNER_TEMP\build.log" } catch { Write-Host "::error::The Windows build or a test failed. Run the Windows build in the private repo to see why."; exit 1 }
+      # Not in a release: its log and its files are for everybody to see.
+      - name: Show real overlays on this screen and check them
+        if: ${{ !inputs.version }}
+        shell: pwsh
+        run: |
+          $out = Join-Path $pwd "windows\dist\overlay-test"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $env:NUDGE_PROBE = Join-Path $pwd "windows\test-overlays\test.probe-1.0.0.nudgeoverlay"
+          $app = Start-Process windows\dist\Nudge\Nudge.exe -ArgumentList "--test-overlays", "`"$out`"" -PassThru
+          $done = $app.WaitForExit(300000)
+          if (Test-Path "$out\results.txt") { Get-Content "$out\results.txt" }
+          if (-not $done) { $app.Kill(); throw "The overlay test did not finish." }
+          if ($app.ExitCode -ne 0) { throw "The overlay test failed." }
+      - name: Make real sound files with this Windows' own parts and check them
+        if: ${{ !inputs.version }}
+        shell: pwsh
+        run: |
+          $out = Join-Path $pwd "windows\dist\recorder-test"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $app = Start-Process windows\dist\Nudge\Nudge.exe -ArgumentList "--test-recorder", "`"$out`"" -PassThru
+          $done = $app.WaitForExit(300000)
+          if (Test-Path "$out\results.txt") { Get-Content "$out\results.txt" }
+          if (-not $done) { $app.Kill(); throw "The recorder test did not finish." }
+          if ($app.ExitCode -ne 0) { throw "The recorder test failed." }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() && !inputs.version }}
+        with:
+          name: Overlay-pictures
+          path: windows/dist/overlay-test
+          if-no-files-found: ignore
       - name: Make the installer
         shell: pwsh
         env:
@@ -84,6 +118,7 @@ jobs:
           Start-Process "$app\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
           if (Test-Path "$app\Nudge.exe") { throw "The uninstaller left Nudge there." }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !inputs.version || inputs.keep }}
         with:
           name: Nudge-windows-setup
           path: |
